@@ -4,6 +4,14 @@
 
 [使用指南](doc/usage.md) · [阅读 Agent](doc/reading-agent.md) · [API 说明](doc/api.md) · [浏览器扩展](extension/README.md) · [Research MCP](plugins/paper-lantern-research-mcp/README.md) · [开发说明](doc/development.md)
 
+## 快速启动
+
+Windows 安装 Python 3.9–3.12 后，双击项目根目录的 **`Paper Lantern.cmd`**，启动器会启动本地服务并在默认浏览器打开文献库。点窗口右上角的 × 可收起到系统托盘，服务会继续运行。要退出，请右键点击托盘图标，选择“停止服务并退出”。
+
+启动器可修改监听 IP 和服务端口。展开“高级配置”可设置本机 HTTP 代理，详见[使用指南](doc/usage.md#安装与启动)。
+
+也可以在项目根目录运行 `python server.py`，然后访问 [本地文献库](http://127.0.0.1:8000/)。
+
 ## 文献管理：从收集到整理
 
 支持上传或拖入本地 PDF、通过 PDF 链接和 arXiv 导入，也能使用 Chrome / Edge 扩展从浏览器发送论文。

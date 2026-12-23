@@ -2243,6 +2243,22 @@ class PaperReaderHandler(SimpleHTTPRequestHandler):
         ".css": "text/css",
     }
 
+    def send_head(self):
+        # A LAN listener must not serve the project directory, configuration
+        # or library files through SimpleHTTPRequestHandler's static fallback.
+        if not self.server.server_address[0].startswith("127."):
+            try:
+                relative = Path(self.translate_path(self.path)).resolve().relative_to(Path(self.directory).resolve())
+            except (OSError, ValueError):
+                self.send_error(404)
+                return None
+            if not relative.parts:
+                self.path = "/index.html"
+            elif relative.as_posix() not in {"index.html", "reader.html", "note.html"} and relative.parts[0] not in {"assets", "vendor"}:
+                self.send_error(404)
+                return None
+        return super().send_head()
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -2720,20 +2736,6 @@ class PaperReaderHandler(SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/pdf")
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        if request_path.endswith((".js", ".mjs")):
-            file_path = Path(self.translate_path(request_path))
-            if not file_path.exists() or not file_path.is_file():
-                self.send_error(404, "File not found")
-                return
-
-            data = file_path.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -4407,6 +4409,8 @@ def open_ai_request(request, timeout):
     try:
         return urllib.request.urlopen(request, timeout=timeout)
     except (urllib.error.URLError, ConnectionResetError) as exc:
+        if os.environ.get("PAPER_LANTERN_EXPLICIT_PROXY") == "1":
+            raise
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         reset = isinstance(reason, ConnectionResetError) or getattr(reason, "winerror", None) == 10054
         proxy = urllib.request.getproxies().get(urlparse(request.full_url).scheme)
@@ -4783,15 +4787,27 @@ def build_keyword_explanations_prompt(keywords):
     )
 
 
-def main(argv=None):
-    import argparse
-    from functools import partial
-    import webbrowser
-
+def load_server_environment():
     mimetypes.add_type("text/javascript", ".js")
     mimetypes.add_type("text/javascript", ".mjs")
     load_env_file(LEGACY_AI_ENV_FILE)
     load_env_file(LEGACY_CLOUD_SYNC_ENV_FILE)
+
+
+def create_server(port, host="127.0.0.1"):
+    from functools import partial
+
+    if not CONFIG_FILE.exists():
+        save_config(BASE_DIR, {})
+    handler = partial(PaperReaderHandler, directory=str(RESOURCE_DIR))
+    return PaperLanternHTTPServer((host, port), handler)
+
+
+def main(argv=None):
+    import argparse
+    import webbrowser
+
+    load_server_environment()
     parser = argparse.ArgumentParser(description="Paper Lantern local server")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8000"))
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser on startup")
@@ -4800,10 +4816,7 @@ def main(argv=None):
         parser.error("port must be between 0 and 65535")
 
     try:
-        if not CONFIG_FILE.exists():
-            save_config(BASE_DIR, {})
-        handler = partial(PaperReaderHandler, directory=str(RESOURCE_DIR))
-        httpd = PaperLanternHTTPServer(("127.0.0.1", args.port), handler)
+        httpd = create_server(args.port)
     except OSError as exc:
         message = f"Could not start Paper Lantern: {exc}\nChoose a writable folder and an available port (--port 8001)."
         print(message, file=sys.stderr, flush=True)
