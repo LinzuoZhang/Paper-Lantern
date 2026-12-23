@@ -97,6 +97,11 @@ def describe_target(config):
 
 @library_locked
 def sync_library(library_dir, config, progress=None):
+    # Keep accounting local to this run. Count successful storage operations,
+    # including manifests, indexes and any files repaired during finalization.
+    stats = new_transfer_stats()
+    config = {**config, "_transfer_stats": stats}
+
     def emit(step, detail="", current=0, total=1, status="running", **extra):
         if callable(progress):
             progress({
@@ -107,6 +112,7 @@ def sync_library(library_dir, config, progress=None):
                 "total": total,
                 "status": status,
                 "updatedAt": utc_now(),
+                **stats,
                 **extra,
             })
 
@@ -117,7 +123,14 @@ def sync_library(library_dir, config, progress=None):
     local_db_path = library_dir / "library_db.json"
     raise_if_sync_cancelled(config)
     local_db = normalize_db(read_json(local_db_path, new_manifest_db()))
-    remote_db = read_remote_manifest(config)
+    try:
+        remote_manifest_data = remote_read(config, MANIFEST_NAME)
+    except FileNotFoundError:
+        remote_manifest_data = None
+    remote_db = (
+        normalize_db(json.loads(remote_manifest_data.decode("utf-8")))
+        if remote_manifest_data is not None else new_manifest_db()
+    )
     merged_db = merge_dbs(local_db, remote_db)
     write_json(local_db_path, merged_db)
     ensure_local_sync_hashes(library_dir, merged_db)
@@ -127,6 +140,7 @@ def sync_library(library_dir, config, progress=None):
     raise_if_sync_cancelled(config)
     local_index = build_local_sync_index(library_dir, merged_db)
     remote_index = read_remote_sync_index(config)
+    had_remote_index = bool(remote_index.get("files"))
     if not remote_index.get("files"):
         remote_index = build_legacy_remote_sync_index(config, remote_db)
 
@@ -144,7 +158,11 @@ def sync_library(library_dir, config, progress=None):
         filesToDownload=files_to_download,
         filesToUpload=files_to_upload,
     )
-    stats = execute_sync_plan(library_dir, config, plan, emit)
+    execute_sync_plan(library_dir, config, plan, emit)
+    # Downloads leave the remote unchanged; uploads replace only their entries.
+    remote_files = dict(remote_index.get("files", {}))
+    for path in plan["upload"]:
+        remote_files[path] = local_index["files"][path]
 
     emit("finalize", "Refreshing local library records.", 0, 1)
     raise_if_sync_cancelled(config)
@@ -152,15 +170,50 @@ def sync_library(library_dir, config, progress=None):
     final_db = merge_dbs(local_db, remote_db)
     write_json(local_db_path, final_db)
     ensure_local_sync_hashes(library_dir, final_db)
-    changed_metadata = mirror_category_metadata(library_dir, final_db)
-    for paper_id in set(stats.pop("_downloadedPaperIds", [])) | changed_metadata:
-        record = final_db.get("papers", {}).get(paper_id, {})
-        paper_dir = library_dir / record.get("folder", f"papers/{paper_id}")
-        upload_paper_files(config, paper_id, paper_dir)
-    write_remote_manifest(config, final_db)
+    mirror_category_metadata(library_dir, final_db)
     final_index = build_local_sync_index(library_dir, final_db)
+
+    # Normalizing downloaded JSON or mirroring categories can change individual
+    # files. Repair only those files, never re-upload an entire paper/PDF.
+    repairs = [
+        path for path, entry in final_index["files"].items()
+        if path != MANIFEST_NAME and entry["hash"] != remote_files.get(path, {}).get("hash")
+    ]
+    execute_sync_plan(
+        library_dir, config, {"download": [], "upload": repairs},
+        lambda step, *args, **kwargs: emit("finalize", *args, **kwargs),
+    )
+    for path in repairs:
+        remote_files[path] = final_index["files"][path]
+
+    raise_if_sync_cancelled(config)
+    if remote_manifest_data is None or final_db != remote_db:
+        emit("finalize", f"Uploading {MANIFEST_NAME}", 0, 1, currentFile=MANIFEST_NAME)
+        upload_sync_file(library_dir, config, MANIFEST_NAME)
+        remote_files[MANIFEST_NAME] = final_index["files"][MANIFEST_NAME]
+    else:
+        # The local JSON may have different key order/formatting. The remote
+        # index must describe the bytes actually stored remotely.
+        previous = remote_files.get(MANIFEST_NAME, {})
+        remote_files[MANIFEST_NAME] = bytes_index_entry(remote_manifest_data, previous.get("updatedAt", ""))
+        final_index["files"][MANIFEST_NAME] = remote_files[MANIFEST_NAME]
+
+    # File mtimes differ across replicas and can change on an identical save.
+    # Retain the published entry whenever the content hash is unchanged.
+    for path, entry in final_index["files"].items():
+        previous = remote_files.get(path, {})
+        if previous.get("hash") == entry["hash"]:
+            final_index["files"][path] = previous
+    index_changed = not had_remote_index or any(
+        final_index[key] != remote_index.get(key) for key in ("files", "papers")
+    )
+    if not index_changed:
+        final_index["generatedAt"] = remote_index.get("generatedAt", "")
+    raise_if_sync_cancelled(config)
+    if index_changed:
+        emit("finalize", f"Uploading {SYNC_INDEX_NAME}", 0, 1, currentFile=SYNC_INDEX_NAME)
+        write_remote_sync_index(config, final_index)
     write_local_sync_index(library_dir, final_index)
-    write_remote_sync_index(config, final_index)
 
     result = {**public_status(config), "action": "sync", "syncedAt": utc_now(), "mergedPapers": len(final_db.get("papers", {})), **stats}
     write_sync_state(config, result)
@@ -413,15 +466,10 @@ def index_entry_is_newer(candidate, existing):
 
 
 def execute_sync_plan(library_dir, config, plan, progress=None):
-    stats = {
-        "downloaded": 0,
-        "uploaded": 0,
-        "filesDownloaded": len(plan.get("download", [])),
-        "filesUploaded": len(plan.get("upload", [])),
-        "highlightsMerged": 0,
-        "discussionsMerged": 0,
-        "_downloadedPaperIds": [],
-    }
+    stats = config.get("_transfer_stats")
+    if stats is None:
+        stats = new_transfer_stats()
+        config = {**config, "_transfer_stats": stats}
     downloads = plan.get("download", [])
     uploads = plan.get("upload", [])
     if progress:
@@ -436,11 +484,6 @@ def execute_sync_plan(library_dir, config, plan, progress=None):
             if progress:
                 progress("download", f"Download failed: {relative_path}", index - 1, len(downloads), "error", currentFile=relative_path, filesToDownload=len(downloads), filesToUpload=len(uploads))
             raise
-        if relative_path.endswith("/paper.pdf"):
-            stats["downloaded"] += 1
-        paper_id = paper_id_from_remote_path(relative_path)
-        if paper_id and paper_id not in stats["_downloadedPaperIds"]:
-            stats["_downloadedPaperIds"].append(paper_id)
         if progress:
             progress("download", f"Downloaded {relative_path}", index, len(downloads), currentFile=relative_path, filesToDownload=len(downloads), filesToUpload=len(uploads))
         raise_if_sync_cancelled(config)
@@ -456,8 +499,6 @@ def execute_sync_plan(library_dir, config, plan, progress=None):
             if progress:
                 progress("upload", f"Upload failed: {relative_path}", index - 1, len(uploads), "error", currentFile=relative_path, filesToDownload=len(downloads), filesToUpload=len(uploads))
             raise
-        if relative_path.endswith("/paper.pdf"):
-            stats["uploaded"] += 1
         if progress:
             progress("upload", f"Uploaded {relative_path}", index, len(uploads), currentFile=relative_path, filesToDownload=len(downloads), filesToUpload=len(uploads))
         raise_if_sync_cancelled(config)
@@ -538,8 +579,13 @@ def update_paper_sync_hash(paper_dir):
         "version": 1,
         "highlightsHash": hash_highlights_file(highlights_path),
         "discussionHash": hash_discussion_file(discussion_path),
-        "updatedAt": utc_now(),
     }
+    previous = read_json(paper_dir / PAPER_SYNC_HASH_FILE, {})
+    if isinstance(previous, dict) and previous.get("updatedAt") and all(
+        previous.get(key) == value for key, value in state.items()
+    ):
+        return previous
+    state["updatedAt"] = utc_now()
     write_json(paper_dir / PAPER_SYNC_HASH_FILE, state)
     return state
 
@@ -782,15 +828,38 @@ def default_paper_file_bytes(name):
     return b"[]"
 
 
+def new_transfer_stats():
+    return {
+        "downloaded": 0,
+        "uploaded": 0,
+        "filesDownloaded": 0,
+        "filesUploaded": 0,
+        "highlightsMerged": 0,
+        "discussionsMerged": 0,
+    }
+
+
+def record_remote_transfer(config, relative_path, direction):
+    stats = config.get("_transfer_stats")
+    if stats is not None:
+        stats["filesDownloaded" if direction == "download" else "filesUploaded"] += 1
+        if str(relative_path).endswith("/paper.pdf"):
+            stats["downloaded" if direction == "download" else "uploaded"] += 1
+
+
 def remote_read(config, relative_path):
     if config.get("provider") == "local":
         path = safe_local_path(config["local_dir"], relative_path)
         if not path.exists():
             raise FileNotFoundError(str(path))
-        return path.read_bytes()
+        data = path.read_bytes()
+        record_remote_transfer(config, relative_path, "download")
+        return data
     if config.get("provider") == "webdav":
         try:
-            return webdav_request(config, "GET", relative_path)
+            data = webdav_request(config, "GET", relative_path)
+            record_remote_transfer(config, relative_path, "download")
+            return data
         except RuntimeError as exc:
             if "HTTP 401" in str(exc):
                 raise ValueError("WebDAV authentication failed. 请检查账号和应用密码；坚果云需要使用第三方应用密码，不是登录密码。") from exc
@@ -805,11 +874,13 @@ def remote_write(config, relative_path, data):
         path = safe_local_path(config["local_dir"], relative_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+        record_remote_transfer(config, relative_path, "upload")
         return
     if config.get("provider") == "webdav":
         ensure_webdav_dirs(config, Path(relative_path).parent)
         try:
             webdav_request(config, "PUT", relative_path, data)
+            record_remote_transfer(config, relative_path, "upload")
         except RuntimeError as exc:
             if "HTTP 401" in str(exc):
                 raise ValueError("WebDAV authentication failed. 请检查账号和应用密码；坚果云需要使用第三方应用密码，不是登录密码。") from exc
@@ -870,8 +941,13 @@ def read_json(path, fallback):
 
 
 def write_json(path, data):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = Path(path)
+    # Preserve bytes and mtimes on semantic no-ops (including different key
+    # ordering/whitespace) so housekeeping does not manufacture file changes.
+    if path.exists() and read_json(path, object()) == data:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def write_sync_state(config, state):
